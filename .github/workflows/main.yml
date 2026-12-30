@@ -1,15 +1,20 @@
-name: betbot-scan
+name: betbot-longrun
 on:
   schedule:
-    - cron: "0 1 * * *"
-    - cron: "0 5 * * *"
-    - cron: "0 10 * * *"
-    - cron: "0 14 * * *"
+    - cron: "0 */6 * * *"
   workflow_dispatch:
+
+concurrency:
+  group: betbot-live
+  cancel-in-progress: true
+
+permissions:
+  contents: write
 
 jobs:
   scan:
     runs-on: ubuntu-latest
+    timeout-minutes: 358
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -17,8 +22,18 @@ jobs:
           python-version: "3.11"
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -r requirements.txt
-      - run: python main.py
+      - name: Run bot 5h45m
+        run: timeout 20700s python main.py || true
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+      - name: Save bot state
+        if: always()
+        run: |
+          git config user.name "betbot"
+          git config user.email "betbot@users.noreply.github.com"
+          git add bot_state.json 2>/dev/null || true
+          git diff --cached --quiet || git commit -m "update state"
+          git pull --rebase || true
+          git push || true
