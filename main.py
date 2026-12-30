@@ -16,28 +16,19 @@ TG_TOKEN = RAW_TOKEN.strip()
 TG_CHAT = re.sub(r"\D", "", os.environ.get("TELEGRAM_CHAT_ID", ""))
 ODDS_API_KEY = os.environ.get("ODDS_API_KEY", "").strip().strip('"').strip("'")
 
-MIN_ODDS = 1.70
-MAX_ODDS = 5.50
-MIN_PROB = 0.65
-MAX_PROB = 0.85
-MIN_EV = 0.04
+LIVE_INTERVAL = 60
+LIVE_MIN_PROB = 0.60
+LIVE_ALERT_COOLDOWN = 240
+LIVE_MAX_ALERTS_PER_CYCLE = 15
+TIME_FUTURE_WINDOW = 48 * 3600
+TIME_FUTURE_WINDOW_WIDE = 7 * 24 * 3600
+TIME_PAST_WINDOW = 150 * 60
 MAX_STAKE = 0.08
 KELLY_FRAC = 0.25
-
-QUALITY_BIGBET = 4
-QUALITY_REF = 3
-
-LIVE_INTERVAL = 60
-LIVE_MIN_PROB = 0.70
-LIVE_ALERT_COOLDOWN = 300
-LIVE_MAX_ALERTS_PER_CYCLE = 12
-TIME_FUTURE_WINDOW = 48 * 3600
-TIME_PAST_WINDOW = 150 * 60
 
 STATE_FILE = "bot_state.json"
 HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
 
-# Chỉ dùng cho KÈO CHÍNH (giải lớn, soi kỹ bigbet)
 MAJOR_SOCCER_ESPN = [
     "uefa.champions", "uefa.europa", "uefa.conference",
     "eng.1", "esp.1", "ita.1", "ger.1", "fra.1",
@@ -45,7 +36,6 @@ MAJOR_SOCCER_ESPN = [
 ]
 MAJOR_BASKET_ESPN = ["nba", "euroleague", "mens-college-basketball"]
 
-# Dùng cho KÈO RUNG LIVE (gồm cả giải nhỏ/giải cỏ)
 LIVE_SOCCER_ESPN = [
     "eng.1", "eng.2", "eng.3", "eng.4", "eng.5", "eng.fa", "eng.league_cup",
     "esp.1", "esp.2", "esp.copa_del_rey",
@@ -69,20 +59,12 @@ LIVE_SOCCER_ESPN = [
 ]
 
 PRIORITY_SOCCER_SPORTS = [
-    "soccer_uefa_champs_league",
-    "soccer_uefa_europa_league",
-    "soccer_uefa_europa_conference_league",
-    "soccer_epl",
-    "soccer_spain_la_liga",
-    "soccer_italy_serie_a",
-    "soccer_germany_bundesliga",
-    "soccer_france_ligue_one",
+    "soccer_uefa_champs_league", "soccer_uefa_europa_league",
+    "soccer_uefa_europa_conference_league", "soccer_epl",
+    "soccer_spain_la_liga", "soccer_italy_serie_a",
+    "soccer_germany_bundesliga", "soccer_france_ligue_one",
 ]
-PRIORITY_BASKET_SPORTS = [
-    "basketball_nba",
-    "basketball_euroleague",
-    "basketball_ncaab",
-]
+PRIORITY_BASKET_SPORTS = ["basketball_nba", "basketball_euroleague", "basketball_ncaab"]
 
 S = requests.Session()
 S.headers.update(HEADERS)
@@ -124,11 +106,7 @@ def send_message(chat_id, text, reply_markup=None):
         return None
     first = None
     for i in range(0, len(text), 3900):
-        payload = {
-            "chat_id": chat_id,
-            "text": text[i:i + 3900],
-            "disable_web_page_preview": True,
-        }
+        payload = {"chat_id": chat_id, "text": text[i:i + 3900], "disable_web_page_preview": True}
         if reply_markup and i == 0:
             payload["reply_markup"] = reply_markup
         res = tg_post("sendMessage", payload)
@@ -240,7 +218,7 @@ def parse_iso(ts):
 def espn_event_state(ev):
     return ((ev.get("status") or {}).get("type") or {}).get("state")
 
-def espn_event_in_window(ev):
+def espn_event_in_window(ev, window_seconds=TIME_FUTURE_WINDOW):
     st = espn_event_state(ev)
     if st == "in":
         return True
@@ -250,15 +228,12 @@ def espn_event_in_window(ev):
     if not dt:
         return False
     delta = (dt - datetime.now(timezone.utc)).total_seconds()
-    return 0 <= delta <= TIME_FUTURE_WINDOW
+    return 0 <= delta <= window_seconds
 
-def espn_events_for_league(sport, league):
+def espn_events_for_league(sport, league, window_seconds=TIME_FUTURE_WINDOW):
     now_utc = datetime.now(timezone.utc)
-    dates = [
-        now_utc.strftime("%Y%m%d"),
-        (now_utc + timedelta(days=1)).strftime("%Y%m%d"),
-        (now_utc + timedelta(days=2)).strftime("%Y%m%d"),
-    ]
+    days = 1 if window_seconds <= TIME_FUTURE_WINDOW else 7
+    dates = [(now_utc + timedelta(days=d)).strftime("%Y%m%d") for d in range(days + 1)]
     out, seen = [], set()
     for d in dates:
         sb = espn_scoreboard(sport, league, d)
@@ -266,7 +241,7 @@ def espn_events_for_league(sport, league):
             eid = ev.get("id")
             if eid in seen:
                 continue
-            if not espn_event_in_window(ev):
+            if not espn_event_in_window(ev, window_seconds):
                 continue
             seen.add(eid)
             out.append(ev)
@@ -381,7 +356,23 @@ def dedupe(picks):
             out.append(p)
     return out
 
-# ================= ESPN CONTEXT & QUALITY =================
+def best_per_match(picks):
+    best = {}
+    for p in picks:
+        m = p["match"]
+        if m not in best or p["p"] > best[m]["p"]:
+            best[m] = p
+    return list(best.values())
+
+# ================= THRESHOLDS =================
+def thresholds(level):
+    if level == 0:
+        return 1.70, 0.60, 0.02, 3, False
+    if level == 1:
+        return 1.40, 0.50, 0.0, 2, False
+    return 1.20, 0.35, -1.0, 0, True
+
+# ================= ESPN CONTEXT =================
 def parse_record(comp):
     recs = comp.get("records") or []
     if recs:
@@ -438,28 +429,22 @@ def context_from_summary(summary, home_id, away_id):
         tid = str((inj.get("team") or {}).get("id", ""))
         cnt = len(inj.get("injuries") or [])
         if tid == str(home_id):
-            ctx["h_inj"] = cnt
-            ctx["h_inj_known"] = True
+            ctx["h_inj"] = cnt; ctx["h_inj_known"] = True
         elif tid == str(away_id):
-            ctx["a_inj"] = cnt
-            ctx["a_inj_known"] = True
+            ctx["a_inj"] = cnt; ctx["a_inj_known"] = True
     for r in summary.get("rosters") or []:
         tid = str((r.get("team") or {}).get("id", ""))
         starters = [p for p in (r.get("roster") or []) if p.get("starter")]
         if tid == str(home_id) and starters:
-            ctx["h_lineup"] = len(starters)
-            ctx["h_lineup_known"] = True
+            ctx["h_lineup"] = len(starters); ctx["h_lineup_known"] = True
         elif tid == str(away_id) and starters:
-            ctx["a_lineup"] = len(starters)
-            ctx["a_lineup_known"] = True
+            ctx["a_lineup"] = len(starters); ctx["a_lineup_known"] = True
     pred = summary.get("predictor") or {}
     ht, at = pred.get("homeTeam") or {}, pred.get("awayTeam") or {}
     if ht.get("gameProjection"):
-        ctx["h_rating"] = float(ht["gameProjection"]) / 100
-        ctx["h_rating_known"] = True
+        ctx["h_rating"] = float(ht["gameProjection"]) / 100; ctx["h_rating_known"] = True
     if at.get("gameProjection"):
-        ctx["a_rating"] = float(at["gameProjection"]) / 100
-        ctx["a_rating_known"] = True
+        ctx["a_rating"] = float(at["gameProjection"]) / 100; ctx["a_rating_known"] = True
     hdr = summary.get("header") or {}
     comps = ((hdr.get("competitions") or [{}])[0]).get("competitors") or []
     for c in comps:
@@ -468,58 +453,65 @@ def context_from_summary(summary, home_id, away_id):
         v = 0.6 * wr + 0.4 * form
         recs = c.get("records") or []
         if c.get("homeAway") == "home":
-            ctx["h_form"] = v
-            ctx["h_form_known"] = bool(c.get("form") or recs)
+            ctx["h_form"] = v; ctx["h_form_known"] = bool(c.get("form") or recs)
         elif c.get("homeAway") == "away":
-            ctx["a_form"] = v
-            ctx["a_form_known"] = bool(c.get("form") or recs)
+            ctx["a_form"] = v; ctx["a_form_known"] = bool(c.get("form") or recs)
     return ctx
 
-def assess_quality(summary, ev, sport):
+def assess_quality(summary, ev):
     comp = (ev.get("competitions") or [{}])[0]
     comps = comp.get("competitors") or []
     home = next((c for c in comps if c.get("homeAway") == "home"), {})
     away = next((c for c in comps if c.get("homeAway") == "away"), {})
     ctx = context_from_summary(summary, (home.get("team") or {}).get("id"), (away.get("team") or {}).get("id"))
-
     score = 0
     notes = []
     if ctx["h_lineup_known"] and ctx["a_lineup_known"]:
-        score += 1
-        notes.append(f"XI {ctx['h_lineup']}v{ctx['a_lineup']}")
+        score += 1; notes.append(f"XI {ctx['h_lineup']}v{ctx['a_lineup']}")
     else:
         notes.append("thiếu XI")
     if ctx["h_inj_known"] or ctx["a_inj_known"]:
-        score += 1
-        notes.append(f"chấn thương {ctx['h_inj']}-{ctx['a_inj']}")
+        score += 1; notes.append(f"chấn thương {ctx['h_inj']}-{ctx['a_inj']}")
     else:
         notes.append("thiếu chấn thương")
     if ctx["h_form_known"] and ctx["a_form_known"]:
-        score += 1
-        notes.append(f"form {ctx['h_form']:.2f}/{ctx['a_form']:.2f}")
+        score += 1; notes.append(f"form {ctx['h_form']:.2f}/{ctx['a_form']:.2f}")
     else:
         notes.append("thiếu form")
     if ctx["h_rating_known"] and ctx["a_rating_known"]:
-        score += 1
-        notes.append(f"rating {ctx['h_rating']:.0%}/{ctx['a_rating']:.0%}")
+        score += 1; notes.append(f"rating {ctx['h_rating']:.0%}/{ctx['a_rating']:.0%}")
     else:
         notes.append("thiếu dự đoán")
     h2h = summary.get("headToHeadGames") or summary.get("h2h") or []
     if h2h:
-        score += 1
-        notes.append(f"H2H {len(h2h)} trận")
+        score += 1; notes.append(f"H2H {len(h2h)} trận")
     else:
         notes.append("thiếu H2H")
     return score, notes, ctx
 
-def make_pick(match, sport, part, market, period, pick, odd, p, quality=0, notes=None, ctx=None, relaxed=False):
-    if not odd or not (MIN_ODDS <= odd <= MAX_ODDS):
+def make_pick(match, sport, part, market, period, pick, odd, p, quality=0, notes=None, ctx=None, level=0):
+    min_odds, min_prob, min_ev, min_quality, force = thresholds(level)
+    estimated = False
+    if not odd or odd <= 1.01:
+        if force and p > 0.01:
+            odd = round(1.0 / max(0.05, p), 2)
+            odd = min(max(odd, 1.05), 5.0)
+            estimated = True
+        else:
+            return None
+    if not force:
+        if odd < min_odds or odd > 6.0:
+            return None
+    else:
+        if odd < 1.05 or odd > 6.0:
+            return None
+    p = min(0.97, max(0.01, p))
+    if not force and p < min_prob:
         return None
-    p = min(MAX_PROB, max(0.01, p))
-    if p < (0.55 if relaxed else MIN_PROB):
+    if not force and quality < min_quality:
         return None
     ev = p * odd - 1.0
-    if not relaxed and ev < MIN_EV:
+    if not force and ev < min_ev:
         return None
     return {
         "match": match, "sport": sport, "part": part, "market": market,
@@ -527,13 +519,10 @@ def make_pick(match, sport, part, market, period, pick, odd, p, quality=0, notes
         "p": round(p, 4), "ev": round(ev, 4),
         "stake": round(kelly(p, odd), 4),
         "quality": quality, "notes": notes or [], "ctx": ctx or {},
-        "relaxed": relaxed,
+        "level": level, "estimated_odds": estimated,
     }
 
 # ================= THE ODDS API =================
-def get_priority_keys(group):
-    return PRIORITY_SOCCER_SPORTS if group == "Soccer" else PRIORITY_BASKET_SPORTS
-
 def get_odds_sports_for(group):
     if not ODDS_API_KEY:
         return []
@@ -541,7 +530,8 @@ def get_odds_sports_for(group):
     if not isinstance(d, list):
         return []
     active = {s.get("key"): s for s in d if s.get("active") and not s.get("has_outrights")}
-    return [k for k in get_priority_keys(group) if k in active]
+    keys = PRIORITY_SOCCER_SPORTS if group == "Soccer" else PRIORITY_BASKET_SPORTS
+    return [k for k in keys if k in active]
 
 def fetch_odds(sport_key):
     if sport_key.startswith("soccer"):
@@ -603,14 +593,14 @@ def sharp_fair(rows, names):
         best[n] = max(odds[n]) if odds[n] else 0
     return fair, best
 
-def odds_event_in_window(ev):
+def odds_event_in_window(ev, window_seconds=TIME_FUTURE_WINDOW):
     dt = parse_iso(ev.get("commence_time"))
     if not dt:
         return False
     delta = (dt - datetime.now(timezone.utc)).total_seconds()
-    return -TIME_PAST_WINDOW <= delta <= TIME_FUTURE_WINDOW
+    return -TIME_PAST_WINDOW <= delta <= window_seconds
 
-def analyze_odds_event(ev, sport_key, relaxed=False, quality=0, notes=None, ctx=None):
+def analyze_odds_event(ev, sport_key, level=0, quality=0, notes=None, ctx=None):
     sport = "football" if sport_key.startswith("soccer") else "basketball"
     home, away = ev.get("home_team", "Home"), ev.get("away_team", "Away")
     match = f"{home} vs {away}"
@@ -632,7 +622,7 @@ def analyze_odds_event(ev, sport_key, relaxed=False, quality=0, notes=None, ctx=
                 continue
             p = blend(fair[n], mod[n])
             odd = best[n] if best.get(n) else (1.0 / max(0.05, p))
-            pk = make_pick(match, "football", "FT", "1X2", "FT", n, odd, p, quality, notes, ctx, relaxed)
+            pk = make_pick(match, "football", "FT", "1X2", "FT", n, odd, p, quality, notes, ctx, level)
             if pk: picks.append(pk)
 
         pts = set()
@@ -652,7 +642,7 @@ def analyze_odds_event(ev, sport_key, relaxed=False, quality=0, notes=None, ctx=
                 pm = f.get(side) if f.get(side) is not None else pmod
                 p = blend(pm, pmod)
                 odd = od.get(side) if od.get(side) else (1.0 / max(0.05, p))
-                pk = make_pick(match, "football", "FT", f"O/U {pt}", "FT", side, odd, p, quality, notes, ctx, relaxed)
+                pk = make_pick(match, "football", "FT", f"O/U {pt}", "FT", side, odd, p, quality, notes, ctx, level)
                 if pk: picks.append(pk)
 
         spts = set()
@@ -673,7 +663,7 @@ def analyze_odds_event(ev, sport_key, relaxed=False, quality=0, notes=None, ctx=
                 pm = f.get(team) if f.get(team) is not None else pmod
                 p = blend(pm, pmod)
                 odd = od.get(team) if od.get(team) else (1.0 / max(0.05, p))
-                pk = make_pick(match, "football", "FT", f"HDC {pt:+.2f}", "FT", team, odd, p, quality, notes, ctx, relaxed)
+                pk = make_pick(match, "football", "FT", f"HDC {pt:+.2f}", "FT", team, odd, p, quality, notes, ctx, level)
                 if pk: picks.append(pk)
 
         cpts = set()
@@ -691,7 +681,7 @@ def analyze_odds_event(ev, sport_key, relaxed=False, quality=0, notes=None, ctx=
                 pm = f.get(side) if f.get(side) is not None else pmod
                 p = blend(pm, pmod)
                 odd = od.get(side) if od.get(side) else (1.0 / max(0.05, p))
-                pk = make_pick(match, "football", "FT", f"Góc {pt}", "FT", side, odd, p, quality, notes, ctx, relaxed)
+                pk = make_pick(match, "football", "FT", f"Góc {pt}", "FT", side, odd, p, quality, notes, ctx, level)
                 if pk: picks.append(pk)
 
     else:
@@ -717,7 +707,7 @@ def analyze_odds_event(ev, sport_key, relaxed=False, quality=0, notes=None, ctx=
             pm = f.get(team) if f.get(team) is not None else pmod
             p = blend(pm, pmod)
             odd = od.get(team) if od.get(team) else (1.0 / max(0.05, p))
-            pk = make_pick(match, "basketball", "FT", "ML", "FT", team, odd, p, quality, notes, ctx, relaxed)
+            pk = make_pick(match, "basketball", "FT", "ML", "FT", team, odd, p, quality, notes, ctx, level)
             if pk: picks.append(pk)
 
         spts = set()
@@ -738,7 +728,7 @@ def analyze_odds_event(ev, sport_key, relaxed=False, quality=0, notes=None, ctx=
                 pm = f.get(team) if f.get(team) is not None else pmod
                 p = blend(pm, pmod)
                 odd = od.get(team) if od.get(team) else (1.0 / max(0.05, p))
-                pk = make_pick(match, "basketball", "FT", f"HDC {pt:+.1f}", "FT", team, odd, p, quality, notes, ctx, relaxed)
+                pk = make_pick(match, "basketball", "FT", f"HDC {pt:+.1f}", "FT", team, odd, p, quality, notes, ctx, level)
                 if pk: picks.append(pk)
 
         tpts = set()
@@ -762,7 +752,7 @@ def analyze_odds_event(ev, sport_key, relaxed=False, quality=0, notes=None, ctx=
                 pm = f.get(side) if f.get(side) is not None else pmod
                 p = blend(pm, pmod)
                 odd = od.get(side) if od.get(side) else (1.0 / max(0.05, p))
-                pk = make_pick(match, "basketball", "FT", f"O/U {pt}", period, side, odd, p, quality, notes, ctx, relaxed)
+                pk = make_pick(match, "basketball", "FT", f"O/U {pt}", period, side, odd, p, quality, notes, ctx, level)
                 if pk: picks.append(pk)
 
         props = {}
@@ -785,23 +775,23 @@ def analyze_odds_event(ev, sport_key, relaxed=False, quality=0, notes=None, ctx=
                 fair = {"Over": inv[0] / s, "Under": inv[1] / s}
                 for side in ("Over", "Under"):
                     p = min(0.80, fair[side] + 0.03)
-                    pk = make_pick(match, "basketball", "FT", f"Player PTS {desc} {pt}", "FT", side, mp[side], p, quality, notes, ctx, relaxed)
+                    pk = make_pick(match, "basketball", "FT", f"Player PTS {desc} {pt}", "FT", side, mp[side], p, quality, notes, ctx, level)
                     if pk: picks.append(pk)
     return picks
 
 # ================= ESPN FALLBACK MAIN =================
-def soccer_main_espn(relaxed=False):
+def soccer_main_espn(level=0):
     picks = []
+    window = TIME_FUTURE_WINDOW_WIDE if level == 2 else TIME_FUTURE_WINDOW
+    _, _, _, min_q, _ = thresholds(level)
     for lg in MAJOR_SOCCER_ESPN:
-        for ev in espn_events_for_league("soccer", lg)[:15]:
+        for ev in espn_events_for_league("soccer", lg, window)[:15]:
             if espn_event_state(ev) == "post":
                 continue
             eid = ev.get("id")
             summ = espn_summary("soccer", lg, eid)
-            quality, notes, ctx = assess_quality(summ, ev, "soccer")
-            if not relaxed and quality < QUALITY_BIGBET:
-                continue
-            if relaxed and quality < QUALITY_REF:
+            quality, notes, ctx = assess_quality(summ, ev)
+            if quality < min_q:
                 continue
             odds = extract_espn_odds(summ)
             comp = (ev.get("competitions") or [{}])[0]
@@ -827,13 +817,12 @@ def soccer_main_espn(relaxed=False):
                 for k, pm, label in (("home", ph, hn), ("draw", pd, "Draw"), ("away", pa, an)):
                     if k in odds["1x2"]:
                         p = 0.65 * (1 / odds["1x2"][k]) + 0.35 * pm
-                        pk = make_pick(match, "football", "FT", "1X2", "FT", label, odds["1x2"][k], p, quality, notes, ctx, relaxed)
+                        pk = make_pick(match, "football", "FT", "1X2", "FT", label, odds["1x2"][k], p, quality, notes, ctx, level)
                         if pk: picks.append(pk)
             else:
                 best_k = max((("home", ph, hn), ("draw", pd, "Draw"), ("away", pa, an)), key=lambda x: x[1])
                 p = best_k[1]
-                odd = max(1.30, round(1.0 / max(0.08, p), 2))
-                pk = make_pick(match, "football", "FT", "1X2", "FT", best_k[2], odd, p, quality, notes, ctx, relaxed)
+                pk = make_pick(match, "football", "FT", "1X2", "FT", best_k[2], 0, p, quality, notes, ctx, level)
                 if pk: picks.append(pk)
 
             if odds and "ou" in odds:
@@ -841,14 +830,13 @@ def soccer_main_espn(relaxed=False):
                 po = poisson_over(hl + al, line)
                 for k, pm, label in (("over", po, "Over"), ("under", 1 - po, "Under")):
                     p = 0.65 * (1 / odds["ou"][k]) + 0.35 * pm
-                    pk = make_pick(match, "football", "FT", f"O/U {line}", "FT", label, odds["ou"][k], p, quality, notes, ctx, relaxed)
+                    pk = make_pick(match, "football", "FT", f"O/U {line}", "FT", label, odds["ou"][k], p, quality, notes, ctx, level)
                     if pk: picks.append(pk)
             else:
                 line = 2.5
                 po = poisson_over(hl + al, line)
                 side, p, label = ("Over", po, "Over") if po >= 0.5 else ("Under", 1 - po, "Under")
-                odd = max(1.35, round(1.0 / max(0.08, p), 2))
-                pk = make_pick(match, "football", "FT", f"O/U {line}", "FT", label, odd, p, quality, notes, ctx, relaxed)
+                pk = make_pick(match, "football", "FT", f"O/U {line}", "FT", label, 0, p, quality, notes, ctx, level)
                 if pk: picks.append(pk)
 
             if odds and "hc" in odds:
@@ -857,30 +845,29 @@ def soccer_main_espn(relaxed=False):
                 pac = ah_home_win(al, hl, -line)
                 for k, pm, label in (("home", phc, hn), ("away", pac, an)):
                     p = 0.65 * (1 / odds["hc"][k]) + 0.35 * pm
-                    pk = make_pick(match, "football", "FT", f"HDC {line:+.2f}", "FT", label, odds["hc"][k], p, quality, notes, ctx, relaxed)
+                    pk = make_pick(match, "football", "FT", f"HDC {line:+.2f}", "FT", label, odds["hc"][k], p, quality, notes, ctx, level)
                     if pk: picks.append(pk)
             else:
                 line = round(hl - al, 2)
                 phc = ah_home_win(hl, al, line)
                 pac = ah_home_win(al, hl, -line)
-                side, p, label = (hn, phc, hn) if phc >= pac else (an, pac, an)
-                odd = max(1.35, round(1.0 / max(0.08, p), 2))
-                pk = make_pick(match, "football", "FT", f"HDC {line:+.2f}", "FT", label, odd, p, quality, notes, ctx, relaxed)
+                label, p = (hn, phc) if phc >= pac else (an, pac)
+                pk = make_pick(match, "football", "FT", f"HDC {line:+.2f}", "FT", label, 0, p, quality, notes, ctx, level)
                 if pk: picks.append(pk)
     return sorted(dedupe(picks), key=lambda x: (-x["p"], -x["ev"]))
 
-def basketball_main_espn(relaxed=False):
+def basketball_main_espn(level=0):
     picks = []
+    window = TIME_FUTURE_WINDOW_WIDE if level == 2 else TIME_FUTURE_WINDOW
+    _, _, _, min_q, _ = thresholds(level)
     for lg in MAJOR_BASKET_ESPN:
-        for ev in espn_events_for_league("basketball", lg)[:15]:
+        for ev in espn_events_for_league("basketball", lg, window)[:15]:
             if espn_event_state(ev) == "post":
                 continue
             eid = ev.get("id")
             summ = espn_summary("basketball", lg, eid)
-            quality, notes, ctx = assess_quality(summ, ev, "basketball")
-            if not relaxed and quality < QUALITY_BIGBET:
-                continue
-            if relaxed and quality < QUALITY_REF:
+            quality, notes, ctx = assess_quality(summ, ev)
+            if quality < min_q:
                 continue
             odds = extract_espn_odds(summ)
             comp = (ev.get("competitions") or [{}])[0]
@@ -899,12 +886,11 @@ def basketball_main_espn(relaxed=False):
                 for k, pm, label in (("home", p_h, hn), ("away", 1 - p_h, an)):
                     if k in odds["1x2"]:
                         p = 0.65 * (1 / odds["1x2"][k]) + 0.35 * pm
-                        pk = make_pick(match, "basketball", "FT", "ML", "FT", label, odds["1x2"][k], p, quality, notes, ctx, relaxed)
+                        pk = make_pick(match, "basketball", "FT", "ML", "FT", label, odds["1x2"][k], p, quality, notes, ctx, level)
                         if pk: picks.append(pk)
             else:
-                side, p, label = (hn, p_h, hn) if p_h >= 0.5 else (an, 1 - p_h, an)
-                odd = max(1.30, round(1.0 / max(0.08, p), 2))
-                pk = make_pick(match, "basketball", "FT", "ML", "FT", label, odd, p, quality, notes, ctx, relaxed)
+                label, p = (hn, p_h) if p_h >= 0.5 else (an, 1 - p_h)
+                pk = make_pick(match, "basketball", "FT", "ML", "FT", label, 0, p, quality, notes, ctx, level)
                 if pk: picks.append(pk)
 
             if odds and "hc" in odds:
@@ -913,15 +899,14 @@ def basketball_main_espn(relaxed=False):
                 p_hc_a = norm_cdf(-line, mu_diff, sigma)
                 for k, pm, label in (("home", p_hc_h, hn), ("away", p_hc_a, an)):
                     p = 0.65 * (1 / odds["hc"][k]) + 0.35 * pm
-                    pk = make_pick(match, "basketball", "FT", f"HDC {line:+.1f}", "FT", label, odds["hc"][k], p, quality, notes, ctx, relaxed)
+                    pk = make_pick(match, "basketball", "FT", f"HDC {line:+.1f}", "FT", label, odds["hc"][k], p, quality, notes, ctx, level)
                     if pk: picks.append(pk)
             else:
                 line = round(-mu_diff, 1)
                 p_hc_h = 1 - norm_cdf(-line, mu_diff, sigma)
                 p_hc_a = norm_cdf(-line, mu_diff, sigma)
-                side, p, label = (hn, p_hc_h, hn) if p_hc_h >= p_hc_a else (an, p_hc_a, an)
-                odd = max(1.35, round(1.0 / max(0.08, p), 2))
-                pk = make_pick(match, "basketball", "FT", f"HDC {line:+.1f}", "FT", label, odd, p, quality, notes, ctx, relaxed)
+                label, p = (hn, p_hc_h) if p_hc_h >= p_hc_a else (an, p_hc_a)
+                pk = make_pick(match, "basketball", "FT", f"HDC {line:+.1f}", "FT", label, 0, p, quality, notes, ctx, level)
                 if pk: picks.append(pk)
 
             if odds and "ou" in odds:
@@ -929,78 +914,79 @@ def basketball_main_espn(relaxed=False):
                 po = 1 - norm_cdf(line, mu_total, sigma)
                 for k, pm, label in (("over", po, "Over"), ("under", 1 - po, "Under")):
                     p = 0.65 * (1 / odds["ou"][k]) + 0.35 * pm
-                    pk = make_pick(match, "basketball", "FT", f"O/U {line}", "FT", label, odds["ou"][k], p, quality, notes, ctx, relaxed)
+                    pk = make_pick(match, "basketball", "FT", f"O/U {line}", "FT", label, odds["ou"][k], p, quality, notes, ctx, level)
                     if pk: picks.append(pk)
             else:
                 line = round(mu_total, 1)
                 po = 1 - norm_cdf(line, mu_total, sigma)
-                side, p, label = ("Over", po, "Over") if po >= 0.5 else ("Under", 1 - po, "Under")
-                odd = max(1.35, round(1.0 / max(0.08, p), 2))
-                pk = make_pick(match, "basketball", "FT", f"O/U {line}", "FT", label, odd, p, quality, notes, ctx, relaxed)
+                label, p = ("Over", po) if po >= 0.5 else ("Under", 1 - po)
+                pk = make_pick(match, "basketball", "FT", f"O/U {line}", "FT", label, 0, p, quality, notes, ctx, level)
                 if pk: picks.append(pk)
     return sorted(dedupe(picks), key=lambda x: (-x["p"], -x["ev"]))
 
-def soccer_main_picks(relaxed=False):
+def soccer_main_picks(level=0):
     picks = []
+    window = TIME_FUTURE_WINDOW_WIDE if level == 2 else TIME_FUTURE_WINDOW
     if ODDS_API_KEY:
         for sk in get_odds_sports_for("Soccer"):
             for ev in fetch_odds(sk)[:20]:
-                if not odds_event_in_window(ev):
+                if not odds_event_in_window(ev, window):
                     continue
                 try:
-                    picks += analyze_odds_event(ev, sk, relaxed)
+                    picks += analyze_odds_event(ev, sk, level)
                 except Exception as e:
                     print("ERR soccer:", e)
                 time.sleep(0.12)
     picks = [p for p in dedupe(picks) if p["sport"] == "football" and p["part"] == "FT"]
     if not picks:
-        picks = soccer_main_espn(relaxed=relaxed)
-    return sorted(picks, key=lambda x: (-x["quality"], -x["p"], -x["ev"]))
+        picks = soccer_main_espn(level)
+    if level == 2:
+        picks = best_per_match(picks)
+    return sorted(picks, key=lambda x: (-x["p"], -x["ev"]))
 
-def basketball_main_picks(relaxed=False):
+def basketball_main_picks(level=0):
     picks = []
+    window = TIME_FUTURE_WINDOW_WIDE if level == 2 else TIME_FUTURE_WINDOW
     if ODDS_API_KEY:
         for sk in get_odds_sports_for("Basketball"):
             for ev in fetch_odds(sk)[:20]:
-                if not odds_event_in_window(ev):
+                if not odds_event_in_window(ev, window):
                     continue
                 try:
-                    picks += analyze_odds_event(ev, sk, relaxed)
+                    picks += analyze_odds_event(ev, sk, level)
                 except Exception as e:
                     print("ERR basket:", e)
                 time.sleep(0.12)
     picks = [p for p in dedupe(picks) if p["sport"] == "basketball" and p["part"] == "FT"]
     if not picks:
-        picks = basketball_main_espn(relaxed=relaxed)
-    return sorted(picks, key=lambda x: (-x["quality"], -x["p"], -x["ev"]))
+        picks = basketball_main_espn(level)
+    if level == 2:
+        picks = best_per_match(picks)
+    return sorted(picks, key=lambda x: (-x["p"], -x["ev"]))
 
 def get_soccer_main_with_fallback():
-    picks = soccer_main_picks(relaxed=False)
-    if picks:
-        return picks, False
-    picks = soccer_main_picks(relaxed=True)
-    if picks:
-        return picks, True
-    return [], True
+    for lvl in (0, 1, 2):
+        p = soccer_main_picks(lvl)
+        if p:
+            return p, lvl
+    return [], 2
 
 def get_basketball_main_with_fallback():
-    picks = basketball_main_picks(relaxed=False)
-    if picks:
-        return picks, False
-    picks = basketball_main_picks(relaxed=True)
-    if picks:
-        return picks, True
-    return [], True
+    for lvl in (0, 1, 2):
+        p = basketball_main_picks(lvl)
+        if p:
+            return p, lvl
+    return [], 2
 
-# ================= LIVE RUNG — QUÉT CẢ GIẢI NHỎ =================
+# ================= LIVE RUNG =================
 def _fetch_league_live(lg):
     out = []
     try:
         sb = espn_scoreboard("soccer", lg)
         league_name = lg
-        leagues_info = sb.get("leagues") or []
-        if leagues_info and isinstance(leagues_info, list):
-            league_name = leagues_info[0].get("name") or lg
+        li = sb.get("leagues") or []
+        if li and isinstance(li, list):
+            league_name = li[0].get("name") or lg
         for ev in sb.get("events") or []:
             if espn_event_state(ev) != "in":
                 continue
@@ -1019,7 +1005,6 @@ def _fetch_league_live(lg):
             rem = max(1, 90 - minute)
             rem_half = max(1, 45 - minute) if period == 1 else rem
             diff = abs(hs - as_)
-            # Giải nhỏ thường cởi mở hơn, nhịp bàn cao hơn một chút
             rate = 0.034 if diff <= 1 else 0.024
             lam_rem = rate * rem
             lam_half = rate * rem_half
@@ -1041,12 +1026,9 @@ def _fetch_league_live(lg):
 def live_rung_scan():
     leagues = list(dict.fromkeys(LIVE_SOCCER_ESPN))
     results = []
-    # Quét song song nhiều giải để kịp 60 giây
     with ThreadPoolExecutor(max_workers=12) as ex:
         for part in ex.map(_fetch_league_live, leagues):
             results.extend(part)
-
-    # Quét thêm endpoint "all" nếu ESPN hỗ trợ
     try:
         sb_all = espn_scoreboard("soccer", "all")
         for ev in sb_all.get("events") or []:
@@ -1084,7 +1066,6 @@ def live_rung_scan():
     except Exception:
         pass
 
-    # Khử trùng theo id trận
     seen = set()
     unique = []
     for it in results:
@@ -1092,14 +1073,14 @@ def live_rung_scan():
             continue
         seen.add(it["id"])
         unique.append(it)
-
     unique.sort(key=lambda x: (-max(x["p_one"], x["p_half"]), x["minute"]))
     return unique
 
-def format_live(items, title="🔴 KÈO RUNG TRỰC TIẾP (mọi giải đấu)"):
+def format_live(items, title="🔴 KÈO RUNG TRỰC TIẾP (mọi giải)", min_prob=LIVE_MIN_PROB):
+    items = [it for it in items if max(it["p_one"], it["p_half"]) >= min_prob]
     if not items:
-        return title + "\nHiện không có trận live nào đạt ngưỡng ≥70% có thêm bàn."
-    lines = [title]
+        return title + f"\nKhông có trận live nào đạt ngưỡng ≥{min_prob:.0%} có thêm bàn."
+    lines = [title + f" — ngưỡng ≥{min_prob:.0%}"]
     for it in items[:20]:
         lg = it.get("league") or it.get("league_slug") or ""
         lines.append(
@@ -1117,7 +1098,7 @@ def live_watcher():
             sent = STATE.get("live_sent", {})
             new_items = []
             for it in items:
-                if it["p_one"] < LIVE_MIN_PROB and it["p_half"] < LIVE_MIN_PROB:
+                if max(it["p_one"], it["p_half"]) < LIVE_MIN_PROB:
                     continue
                 key = f"{it['id']}|{it['period']}|{it['score']}"
                 last = sent.get(key, 0)
@@ -1133,7 +1114,7 @@ def live_watcher():
                 if TG_CHAT:
                     send_message(
                         TG_CHAT,
-                        format_live(new_items, "🚨 KÈO RUNG TỰ ĐỘNG (MỌI GIẢI) — CÓ DẤU HIỆU THÊM BÀN ≥70%"),
+                        format_live(new_items, "🚨 KÈO RUNG TỰ ĐỘNG (MỌI GIẢI) — CÓ DẤU HIỆU THÊM BÀN ≥60%"),
                         kb_menu_only(),
                     )
         except Exception as e:
@@ -1141,21 +1122,24 @@ def live_watcher():
         time.sleep(LIVE_INTERVAL)
 
 # ================= FORMAT & HANDLERS =================
-def format_main(picks, title, relaxed=False):
+def format_main(picks, title, level=0):
     if not picks:
-        return title + "\nKhông có kèo đạt chuẩn soi kỹ (cần đủ XI, chấn thương, phong độ, dự đoán trình độ)."
-    if relaxed:
-        header = title + "\n⚠️ Chưa đủ 4/5 yếu tố phân tích — đây là kèo tham khảo đã chấm điểm chất lượng:"
+        return title + "\nKhông có trận giải lớn nào trong lịch hiện tại."
+    if level == 0:
+        header = title + "\n✅ CHUẨN BIGBET: odds≥1.70, win≥60%, EV≥+2%, chất lượng ≥3/5"
+    elif level == 1:
+        header = title + "\n⚠️ GẦN CHUẨN BIGBET (đã hạ ngưỡng: odds≥1.40, win≥50%, EV≥0, chất lượng ≥2/5)"
     else:
-        header = title + f"\n✅ Chuẩn BIGBET: odds≥{MIN_ODDS}, win {MIN_PROB:.0%}-{MAX_PROB:.0%}, EV≥{MIN_EV:.0%}, quality ≥{QUALITY_BIGBET}/5"
+        header = title + "\n📌 KÈO THAM KHẢO — ưu tiên tỉ lệ win cao nhất; [ước lượng] = odds tự tính từ mô hình do thiếu giá nhà cái"
     lines = [header]
     for a in picks[:12]:
         q = a.get("quality", 0)
         notes = ", ".join(a.get("notes") or [])
+        est = " [ước lượng]" if a.get("estimated_odds") else ""
         lines.append(
-            f"• {a['match']} | {a['period']} {a['market']} {a['pick']} @ {a['odds']:.2f} "
+            f"• {a['match']} | {a['period']} {a['market']} {a['pick']} @ {a['odds']:.2f}{est} "
             f"| Win={a['p']:.0%} | EV={a['ev']:+.1%} | Stake={a['stake']:.1%} "
-            f"| Chất lượng={q}/5 [{notes}]"
+            f"| CL={q}/5 [{notes}]"
         )
     return "\n".join(lines)
 
@@ -1189,22 +1173,22 @@ def handle_update(upd):
             send_bb_menu(chat_id)
         elif data == "fb:main":
             loading = send_loading(chat_id, "⏳ Đang soi kỹ kèo chính bóng đá...")
-            picks, relaxed = get_soccer_main_with_fallback()
+            picks, lvl = get_soccer_main_with_fallback()
             if loading:
                 delete_message(chat_id, loading)
-            send_message(chat_id, format_main(picks, "⚽ KÈO CHÍNH BÓNG ĐÁ — SOI KỸ BIGBET", relaxed), kb_menu_only())
+            send_message(chat_id, format_main(picks, "⚽ KÈO CHÍNH BÓNG ĐÁ", lvl), kb_menu_only())
         elif data == "fb:live":
             loading = send_loading(chat_id, "⏳ Đang quét kèo rung live mọi giải...")
             items = live_rung_scan()
             if loading:
                 delete_message(chat_id, loading)
-            send_message(chat_id, format_live(items, "🔴 KÈO RUNG LIVE (thủ công — mọi giải)"), kb_menu_only())
+            send_message(chat_id, format_live(items, "🔴 KÈO RUNG LIVE (mọi giải)"), kb_menu_only())
         elif data == "bb:main":
             loading = send_loading(chat_id, "⏳ Đang soi kỹ kèo chính bóng rổ...")
-            picks, relaxed = get_basketball_main_with_fallback()
+            picks, lvl = get_basketball_main_with_fallback()
             if loading:
                 delete_message(chat_id, loading)
-            send_message(chat_id, format_main(picks, "🏀 KÈO CHÍNH BÓNG RỔ — SOI KỸ BIGBET", relaxed), kb_menu_only())
+            send_message(chat_id, format_main(picks, "🏀 KÈO CHÍNH BÓNG RỔ", lvl), kb_menu_only())
 
 def telegram_loop():
     while True:
@@ -1227,7 +1211,7 @@ def telegram_loop():
             time.sleep(3)
 
 def main():
-    print("Bot started. Live rung all leagues every", LIVE_INTERVAL, "s")
+    print("Bot started. Live rung ≥60% mọi giải, kèo chính bigbet fallback 3 tầng")
     threading.Thread(target=telegram_loop, daemon=True).start()
     threading.Thread(target=live_watcher, daemon=True).start()
     while True:
