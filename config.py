@@ -1,11 +1,15 @@
-MIN_ODDS = 1.80
+MIN_ODDS = 1.70
 MAX_ODDS = 6.00
-MIN_EV = 0.05
+MIN_EV = 0.04
 MIN_PROB = 0.55
 KELLY_FRAC = 0.25
 
-# Ngưỡng confidence cho từng môn
-FOOTBALL_MARKETS = ["1X2_FT", "1X2_HT", "OU_2.5_FT", "OU_1.5_HT", "BTTS"]
-BASKETBALL_MARKETS = ["1X2_FT", "OU_FT", "1X2_Q1", "OU_Q1", "1X2_Q2", "OU_Q2"]
+# Bóng đá
+FOOTBALL_FT_MARKETS = ["1X2", "AH", "OU", "CORNERS"]
+FOOTBALL_LIVE_LINES = [0.5, 0.75]  # kèo rung hiệp 1/2
+
+# Bóng rổ
+BASKETBALL_PERIODS = ["FT", "Q1", "Q2", "Q3", "Q4"]
+BASKETBALL_MARKETS = ["HC", "OU", "PLAYER_PTS"]
 
 FORM_WINDOW = 10
