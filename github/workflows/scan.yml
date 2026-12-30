@@ -1,0 +1,20 @@
+name: betbot-scan
+on:
+  schedule:
+    - cron: "0 1 * * *"   # 08:00 giờ VN
+    - cron: "0 5 * * *"   # 12:00 giờ VN (quét kèo rung trưa)
+  workflow_dispatch:
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - run: python main.py
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
