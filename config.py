@@ -1,0 +1,11 @@
+MIN_ODDS = 1.80
+MAX_ODDS = 6.00
+MIN_EV = 0.05
+MIN_PROB = 0.55
+KELLY_FRAC = 0.25
+
+# Ngưỡng confidence cho từng môn
+FOOTBALL_MARKETS = ["1X2_FT", "1X2_HT", "OU_2.5_FT", "OU_1.5_HT", "BTTS"]
+BASKETBALL_MARKETS = ["1X2_FT", "OU_FT", "1X2_Q1", "OU_Q1", "1X2_Q2", "OU_Q2"]
+
+FORM_WINDOW = 10
