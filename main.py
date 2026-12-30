@@ -27,22 +27,33 @@ KELLY_FRAC = 0.25
 LIVE_INTERVAL = 60
 LIVE_MIN_PROB = 0.70
 LIVE_ALERT_COOLDOWN = 300
+TIME_FUTURE_WINDOW = 24 * 3600
+TIME_PAST_WINDOW = 150 * 60
 
 STATE_FILE = "bot_state.json"
 HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
 
-ESPN_SOCCER = [
-    "eng.1", "esp.1", "ita.1", "ger.1", "fra.1", "ned.1", "por.1",
-    "bra.1", "arg.1", "usa.1", "mex.1", "jpn.1", "kor.1", "sau.1",
-    "uefa.champions", "uefa.europa", "eng.2", "esp.2", "ita.2", "ger.2", "fra.2",
+# Giải lớn: C1/C2/C3 + top 5 châu Âu
+MAJOR_SOCCER_ESPN = [
+    "uefa.champions", "uefa.europa", "uefa.conference",
+    "eng.1", "esp.1", "ita.1", "ger.1", "fra.1",
 ]
-ESPN_BASKET = ["nba", "wnba", "mens-college-basketball", "euroleague", "nbl", "cba"]
-PRIORITY_SPORTS = [
-    "soccer_epl", "soccer_spain_la_liga", "soccer_italy_serie_a",
-    "soccer_germany_bundesliga", "soccer_france_ligue_one",
-    "soccer_uefa_champs_league", "soccer_uefa_europa_league",
-    "soccer_brazil_campeonato", "soccer_usa_mls", "soccer_argentina_primera_division",
-    "basketball_nba", "basketball_euroleague", "basketball_ncaab",
+MAJOR_BASKET_ESPN = ["nba", "euroleague", "mens-college-basketball"]
+
+PRIORITY_SOCCER_SPORTS = [
+    "soccer_uefa_champs_league",
+    "soccer_uefa_europa_league",
+    "soccer_uefa_europa_conference_league",
+    "soccer_epl",
+    "soccer_spain_la_liga",
+    "soccer_italy_serie_a",
+    "soccer_germany_bundesliga",
+    "soccer_france_ligue_one",
+]
+PRIORITY_BASKET_SPORTS = [
+    "basketball_nba",
+    "basketball_euroleague",
+    "basketball_ncaab",
 ]
 
 S = requests.Session()
@@ -51,11 +62,15 @@ S.headers.update(HEADERS)
 # ================= STATE =================
 def load_state():
     if not os.path.exists(STATE_FILE):
-        return {"offset": 0, "live_sent": {}}
+        return {"offset": 0, "live_sent": {}, "menus": {}}
     try:
-        return json.load(open(STATE_FILE, "r", encoding="utf-8"))
+        d = json.load(open(STATE_FILE, "r", encoding="utf-8"))
+        d.setdefault("offset", 0)
+        d.setdefault("live_sent", {})
+        d.setdefault("menus", {})
+        return d
     except Exception:
-        return {"offset": 0, "live_sent": {}}
+        return {"offset": 0, "live_sent": {}, "menus": {}}
 
 def save_state(st):
     try:
@@ -78,15 +93,34 @@ def tg_post(method, payload):
 
 def send_message(chat_id, text, reply_markup=None):
     if not chat_id:
-        return
+        return None
+    first = None
     for i in range(0, len(text), 3900):
-        payload = {"chat_id": chat_id, "text": text[i:i+3900], "disable_web_page_preview": True}
+        payload = {
+            "chat_id": chat_id,
+            "text": text[i:i + 3900],
+            "disable_web_page_preview": True,
+        }
         if reply_markup and i == 0:
             payload["reply_markup"] = reply_markup
-        tg_post("sendMessage", payload)
+        res = tg_post("sendMessage", payload)
+        if first is None:
+            first = res
+    return first
+
+def delete_message(chat_id, message_id):
+    if not chat_id or not message_id:
+        return
+    tg_post("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
 
 def answer_cb(cb_id, text=""):
     tg_post("answerCallbackQuery", {"callback_query_id": cb_id, "text": text})
+
+def send_loading(chat_id, text="⏳ Đang tải..."):
+    res = send_message(chat_id, text)
+    if res and res.get("ok"):
+        return res.get("result", {}).get("message_id")
+    return None
 
 # ================= MENUS =================
 def kb_root():
@@ -108,14 +142,44 @@ def kb_basketball():
         [{"text": "⬅️ Quay lại", "callback_data": "m:root"}],
     ]}
 
+def kb_menu_only():
+    return {"inline_keyboard": [[{"text": "☰ Menu", "callback_data": "m:root"}]]}
+
+def pop_menu(chat_id):
+    menus = STATE.get("menus", {})
+    mid = menus.pop(str(chat_id), None)
+    save_state(STATE)
+    return mid
+
+def set_menu(chat_id, msg_id):
+    if not msg_id:
+        return
+    STATE.setdefault("menus", {})[str(chat_id)] = msg_id
+    save_state(STATE)
+
 def send_root(chat_id):
-    send_message(chat_id, "Chọn môn:", kb_root())
+    old = pop_menu(chat_id)
+    if old:
+        delete_message(chat_id, old)
+    res = send_message(chat_id, "Chọn môn:", kb_root())
+    if res and res.get("ok"):
+        set_menu(chat_id, res.get("result", {}).get("message_id"))
 
 def send_fb_menu(chat_id):
-    send_message(chat_id, "⚽ Bóng đá — chọn:", kb_football())
+    old = pop_menu(chat_id)
+    if old:
+        delete_message(chat_id, old)
+    res = send_message(chat_id, "⚽ Bóng đá — chọn:", kb_football())
+    if res and res.get("ok"):
+        set_menu(chat_id, res.get("result", {}).get("message_id"))
 
 def send_bb_menu(chat_id):
-    send_message(chat_id, "🏀 Bóng rổ — chọn:", kb_basketball())
+    old = pop_menu(chat_id)
+    if old:
+        delete_message(chat_id, old)
+    res = send_message(chat_id, "🏀 Bóng rổ — chọn:", kb_basketball())
+    if res and res.get("ok"):
+        set_menu(chat_id, res.get("result", {}).get("message_id"))
 
 # ================= HTTP =================
 def fetch_json(url, timeout=12):
@@ -136,6 +200,47 @@ def espn_scoreboard(sport, league, date_compact=None):
 
 def espn_summary(sport, league, eid):
     return fetch_json(f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/summary?event={eid}") or {}
+
+def parse_iso(ts):
+    if not ts:
+        return None
+    try:
+        return datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+def espn_event_state(ev):
+    return ((ev.get("status") or {}).get("type") or {}).get("state")
+
+def espn_event_in_window(ev):
+    st = espn_event_state(ev)
+    if st == "in":
+        return True
+    if st != "pre":
+        return False
+    dt = parse_iso(ev.get("date"))
+    if not dt:
+        return False
+    delta = (dt - datetime.now(timezone.utc)).total_seconds()
+    return 0 <= delta <= TIME_FUTURE_WINDOW
+
+def espn_events_for_league(sport, league):
+    now_utc = datetime.now(timezone.utc)
+    dates = [now_utc.strftime("%Y%m%d"),
+             (now_utc + timedelta(days=1)).strftime("%Y%m%d")]
+    out = []
+    seen = set()
+    for d in dates:
+        sb = espn_scoreboard(sport, league, d)
+        for ev in sb.get("events") or []:
+            eid = ev.get("id")
+            if eid in seen:
+                continue
+            if not espn_event_in_window(ev):
+                continue
+            seen.add(eid)
+            out.append(ev)
+    return out
 
 # ================= MATH =================
 def poisson_pmf(k, lam):
@@ -253,7 +358,8 @@ def make_pick(match, sport, part, market, period, pick, odd, p):
 def dedupe(picks):
     seen, out = set(), []
     for p in picks:
-        if not p: continue
+        if not p:
+            continue
         key = (p["match"], p["market"], p["period"], p["pick"])
         if key not in seen:
             seen.add(key)
@@ -292,7 +398,8 @@ def extract_espn_odds(summary):
     dm = to_decimal((o.get("drawOdds") or {}).get("moneyLine"))
     if hm and am:
         out["1x2"] = {"home": hm, "away": am}
-        if dm: out["1x2"]["draw"] = dm
+        if dm:
+            out["1x2"]["draw"] = dm
     sp = o.get("spread")
     hs = to_decimal((o.get("homeTeamOdds") or {}).get("spreadOdds"))
     as_ = to_decimal((o.get("awayTeamOdds") or {}).get("spreadOdds"))
@@ -331,21 +438,19 @@ def context_from_summary(summary, home_id, away_id):
         elif c.get("homeAway") == "away": ctx["a_form"] = v
     return ctx
 
-# ================= THE ODDS API (BET365 + PINNACLE) =================
-def get_odds_sports_for(group, limit=5):
+# ================= THE ODDS API =================
+def get_priority_keys(group):
+    return PRIORITY_SOCCER_SPORTS if group == "Soccer" else PRIORITY_BASKET_SPORTS
+
+def get_odds_sports_for(group):
     if not ODDS_API_KEY:
         return []
     d = fetch_json(f"https://api.the-odds-api.com/v4/sports/?apiKey={ODDS_API_KEY}")
     if not isinstance(d, list):
         return []
     active = {s.get("key"): s for s in d if s.get("active") and not s.get("has_outrights")}
-    chosen = [k for k in PRIORITY_SPORTS if k in active and active[k].get("group") == group]
-    for k, s in active.items():
-        if k not in chosen and s.get("group") == group:
-            chosen.append(k)
-        if len(chosen) >= limit:
-            break
-    return chosen[:limit]
+    chosen = [k for k in get_priority_keys(group) if k in active]
+    return chosen
 
 def fetch_odds(sport_key):
     if sport_key.startswith("soccer"):
@@ -374,6 +479,25 @@ def market_rows(books, key, point=None):
                 rows.append({o.get("name"): float(o.get("price") or 0) for o in outs})
     return rows
 
+def spread_rows(books, home, away, home_point=None):
+    rows = []
+    for b in books:
+        for m in b.get("markets") or []:
+            if m.get("key") != "spreads":
+                continue
+            outs = m.get("outcomes") or []
+            ho = next((o for o in outs if o.get("name") == home), None)
+            ao = next((o for o in outs if o.get("name") == away), None)
+            if not ho or not ao:
+                continue
+            if home_point is not None:
+                if ho.get("point") is None:
+                    continue
+                if abs(float(ho["point"]) - home_point) > 0.01:
+                    continue
+            rows.append({home: float(ho.get("price") or 0), away: float(ao.get("price") or 0)})
+    return rows
+
 def sharp_fair(rows, names):
     probs = {n: [] for n in names}
     odds = {n: [] for n in names}
@@ -389,6 +513,13 @@ def sharp_fair(rows, names):
         fair[n] = sum(probs[n]) / len(probs[n]) if probs[n] else None
         best[n] = max(odds[n]) if odds[n] else 0
     return fair, best
+
+def odds_event_in_window(ev):
+    dt = parse_iso(ev.get("commence_time"))
+    if not dt:
+        return False
+    delta = (dt - datetime.now(timezone.utc)).total_seconds()
+    return -TIME_PAST_WINDOW <= delta <= TIME_FUTURE_WINDOW
 
 def analyze_odds_event(ev, sport_key):
     sport = "football" if sport_key.startswith("soccer") else "basketball"
@@ -440,7 +571,7 @@ def analyze_odds_event(ev, sport_key):
                         if o.get("name") == home and o.get("point") is not None:
                             spts.add(float(o["point"]))
         for pt in spts:
-            rows = market_rows(books, "spreads", pt)
+            rows = spread_rows(books, home, away, pt)
             f, od = sharp_fair(rows, [home, away])
             if not f.get(home):
                 continue
@@ -503,7 +634,7 @@ def analyze_odds_event(ev, sport_key):
                         if o.get("name") == home and o.get("point") is not None:
                             spts.add(float(o["point"]))
         for pt in spts:
-            rows = market_rows(books, "spreads", pt)
+            rows = spread_rows(books, home, away, pt)
             f, od = sharp_fair(rows, [home, away])
             if not f.get(home):
                 continue
@@ -561,14 +692,12 @@ def analyze_odds_event(ev, sport_key):
                     if pk: picks.append(pk)
     return picks
 
-# ================= ESPN FALLBACK MAIN PICKS =================
+# ================= ESPN FALLBACK MAIN =================
 def soccer_main_espn():
     picks = []
-    date_compact = (datetime.now(timezone.utc) + timedelta(hours=7)).strftime("%Y%m%d")
-    for lg in ESPN_SOCCER:
-        sb = espn_scoreboard("soccer", lg, date_compact)
-        for ev in (sb.get("events") or [])[:15]:
-            if ((ev.get("status") or {}).get("type") or {}).get("state") != "pre":
+    for lg in MAJOR_SOCCER_ESPN:
+        for ev in espn_events_for_league("soccer", lg)[:15]:
+            if espn_event_state(ev) == "post":
                 continue
             eid = ev.get("id")
             summ = espn_summary("soccer", lg, eid)
@@ -595,35 +724,33 @@ def soccer_main_espn():
                 hl, al = inverse_poisson(fh, fd, fa)
             if "1x2" in odds:
                 ph, pd, pa = poisson_1x2(hl, al)
-                for k, pm in (("home", ph), ("draw", pd), ("away", pa)):
+                for k, pm, label in (("home", ph, hn), ("draw", pd, "Draw"), ("away", pa, an)):
                     if k in odds["1x2"]:
                         p = 0.65 * (1 / odds["1x2"][k]) + 0.35 * pm
-                        pk = make_pick(match, "football", "FT", "1X2", "FT", k, odds["1x2"][k], p)
+                        pk = make_pick(match, "football", "FT", "1X2", "FT", label, odds["1x2"][k], p)
                         if pk: picks.append(pk)
             if "ou" in odds:
                 line = odds["ou"]["line"]
                 po = poisson_over(hl + al, line)
-                for k, pm in (("over", po), ("under", 1 - po)):
+                for k, pm, label in (("over", po, "Over"), ("under", 1 - po, "Under")):
                     p = 0.65 * (1 / odds["ou"][k]) + 0.35 * pm
-                    pk = make_pick(match, "football", "FT", f"O/U {line}", "FT", k, odds["ou"][k], p)
+                    pk = make_pick(match, "football", "FT", f"O/U {line}", "FT", label, odds["ou"][k], p)
                     if pk: picks.append(pk)
             if "hc" in odds:
                 line = odds["hc"]["line"]
                 phc = ah_home_win(hl, al, line)
                 pac = ah_home_win(al, hl, -line)
-                for k, pm in (("home", phc), ("away", pac)):
+                for k, pm, label in (("home", phc, hn), ("away", pac, an)):
                     p = 0.65 * (1 / odds["hc"][k]) + 0.35 * pm
-                    pk = make_pick(match, "football", "FT", f"HDC {line:+.2f}", "FT", k, odds["hc"][k], p)
+                    pk = make_pick(match, "football", "FT", f"HDC {line:+.2f}", "FT", label, odds["hc"][k], p)
                     if pk: picks.append(pk)
     return sorted(dedupe(picks), key=lambda x: (-x["p"], -x["ev"]))
 
 def basketball_main_espn():
     picks = []
-    date_compact = (datetime.now(timezone.utc) + timedelta(hours=7)).strftime("%Y%m%d")
-    for lg in ESPN_BASKET:
-        sb = espn_scoreboard("basketball", lg, date_compact)
-        for ev in (sb.get("events") or [])[:15]:
-            if ((ev.get("status") or {}).get("type") or {}).get("state") != "pre":
+    for lg in MAJOR_BASKET_ESPN:
+        for ev in espn_events_for_league("basketball", lg)[:15]:
+            if espn_event_state(ev) == "post":
                 continue
             eid = ev.get("id")
             summ = espn_summary("basketball", lg, eid)
@@ -642,33 +769,35 @@ def basketball_main_espn():
             sigma = 11.5
             if "1x2" in odds:
                 p_h = norm_cdf(0, mu_diff, sigma)
-                for k, pm in (("home", p_h), ("away", 1 - p_h)):
+                for k, pm, label in (("home", p_h, hn), ("away", 1 - p_h, an)):
                     if k in odds["1x2"]:
                         p = 0.65 * (1 / odds["1x2"][k]) + 0.35 * pm
-                        pk = make_pick(match, "basketball", "FT", "ML", "FT", k, odds["1x2"][k], p)
+                        pk = make_pick(match, "basketball", "FT", "ML", "FT", label, odds["1x2"][k], p)
                         if pk: picks.append(pk)
             if "hc" in odds:
                 line = odds["hc"]["line"]
                 p_h = 1 - norm_cdf(-line, mu_diff, sigma)
                 p_a = norm_cdf(-line, mu_diff, sigma)
-                for k, pm in (("home", p_h), ("away", p_a)):
+                for k, pm, label in (("home", p_h, hn), ("away", p_a, an)):
                     p = 0.65 * (1 / odds["hc"][k]) + 0.35 * pm
-                    pk = make_pick(match, "basketball", "FT", f"HDC {line:+.1f}", "FT", k, odds["hc"][k], p)
+                    pk = make_pick(match, "basketball", "FT", f"HDC {line:+.1f}", "FT", label, odds["hc"][k], p)
                     if pk: picks.append(pk)
             if "ou" in odds:
                 line = odds["ou"]["line"]
                 po = 1 - norm_cdf(line, mu_total, sigma)
-                for k, pm in (("over", po), ("under", 1 - po)):
+                for k, pm, label in (("over", po, "Over"), ("under", 1 - po, "Under")):
                     p = 0.65 * (1 / odds["ou"][k]) + 0.35 * pm
-                    pk = make_pick(match, "basketball", "FT", f"O/U {line}", "FT", k, odds["ou"][k], p)
+                    pk = make_pick(match, "basketball", "FT", f"O/U {line}", "FT", label, odds["ou"][k], p)
                     if pk: picks.append(pk)
     return sorted(dedupe(picks), key=lambda x: (-x["p"], -x["ev"]))
 
 def soccer_main_picks():
     picks = []
     if ODDS_API_KEY:
-        for sk in get_odds_sports_for("Soccer", 5):
+        for sk in get_odds_sports_for("Soccer"):
             for ev in fetch_odds(sk)[:20]:
+                if not odds_event_in_window(ev):
+                    continue
                 try:
                     picks += analyze_odds_event(ev, sk)
                 except Exception as e:
@@ -682,8 +811,10 @@ def soccer_main_picks():
 def basketball_main_picks():
     picks = []
     if ODDS_API_KEY:
-        for sk in get_odds_sports_for("Basketball", 4):
+        for sk in get_odds_sports_for("Basketball"):
             for ev in fetch_odds(sk)[:20]:
+                if not odds_event_in_window(ev):
+                    continue
                 try:
                     picks += analyze_odds_event(ev, sk)
                 except Exception as e:
@@ -697,11 +828,10 @@ def basketball_main_picks():
 # ================= LIVE RUNG =================
 def live_rung_scan():
     live = []
-    for lg in ESPN_SOCCER:
+    for lg in MAJOR_SOCCER_ESPN:
         sb = espn_scoreboard("soccer", lg)
         for ev in sb.get("events") or []:
-            st = ((ev.get("status") or {}).get("type") or {}).get("state")
-            if st != "in":
+            if espn_event_state(ev) != "in":
                 continue
             comp = (ev.get("competitions") or [{}])[0]
             comps = comp.get("competitors") or []
@@ -723,19 +853,19 @@ def live_rung_scan():
             lam_half = rate * rem_half
             p_one = 1.0 - math.exp(-lam_rem)
             p_half = 1.0 - math.exp(-lam_half)
-            p_075_rem = poisson_over(lam_rem, 0.75)
-            p_075_half = poisson_over(lam_half, 0.75)
             live.append({
-                "id": ev.get("id"), "league": lg, "match": f"{hn} {hs}-{as_} {an}",
+                "id": ev.get("id"), "league": lg,
+                "match": f"{hn} {hs}-{as_} {an}",
                 "score": f"{hs}-{as_}", "minute": minute, "period": period,
                 "rem": rem, "rem_half": rem_half,
                 "p_one": p_one, "p_half": p_half,
-                "p_075_rem": p_075_rem, "p_075_half": p_075_half,
+                "p_075_rem": poisson_over(lam_rem, 0.75),
+                "p_075_half": poisson_over(lam_half, 0.75),
             })
     live.sort(key=lambda x: (-x["p_one"], x["minute"]))
     return live
 
-def format_live(items, title="🔴 KÈO RUNG TRỰC TIẾP (quét mỗi 60s)"):
+def format_live(items, title="🔴 KÈO RUNG TRỰC TIẾP"):
     if not items:
         return title + "\nHiện không có trận live nào đạt ngưỡng ≥70% có thêm bàn."
     lines = [title]
@@ -761,14 +891,17 @@ def live_watcher():
                 last = sent.get(key, 0)
                 if now - last < LIVE_ALERT_COOLDOWN:
                     continue
-                if last == 0 or it["p_half"] >= 0.75:
-                    sent[key] = now
-                    new_items.append(it)
+                sent[key] = now
+                new_items.append(it)
             if new_items:
                 STATE["live_sent"] = sent
                 save_state(STATE)
                 if TG_CHAT:
-                    send_message(TG_CHAT, format_live(new_items, "🚨 KÈO RUNG MỚI — có thêm bàn ≥70%"))
+                    send_message(
+                        TG_CHAT,
+                        format_live(new_items, "🚨 KÈO RUNG TỰ ĐỘNG — CÓ DẤU HIỆU THÊM BÀN ≥70%"),
+                        kb_menu_only(),
+                    )
         except Exception as e:
             print("LIVE WATCHER ERR:", e)
         time.sleep(LIVE_INTERVAL)
@@ -776,7 +909,9 @@ def live_watcher():
 # ================= FORMAT & HANDLERS =================
 def format_main(picks, title):
     if not picks:
-        return f"{title}\nKhông có kèo nào đạt chuẩn hiện tại (odds≥{MIN_ODDS}, win {MIN_PROB:.0%}-{MAX_PROB:.0%}, EV {MIN_EV:.0%}-{MAX_EV:.0%})."
+        return (f"{title}\nKhông có kèo nào đạt chuẩn hiện tại "
+                f"(odds≥{MIN_ODDS}, win {MIN_PROB:.0%}-{MAX_PROB:.0%}, "
+                f"EV {MIN_EV:.0%}-{MAX_EV:.0%}).")
     lines = [title]
     for a in picks[:15]:
         lines.append(
@@ -794,13 +929,20 @@ def handle_update(upd):
             send_root(chat_id)
         elif text == "/live":
             send_message(chat_id, "⏳ Đang quét live...")
-            send_message(chat_id, format_live(live_rung_scan()))
+            send_message(chat_id, format_live(live_rung_scan()), kb_menu_only())
     elif "callback_query" in upd:
         cq = upd["callback_query"]
         cid = cq["id"]
         chat_id = cq["message"]["chat"]["id"]
+        old_mid = cq["message"]["message_id"]
         data = cq.get("data") or ""
         answer_cb(cid)
+
+        # Xóa tin nhắn menu / kết quả cũ để chat gọn
+        delete_message(chat_id, old_mid)
+        STATE.get("menus", {}).pop(str(chat_id), None)
+        save_state(STATE)
+
         if data == "m:root":
             send_root(chat_id)
         elif data == "m:fb":
@@ -808,14 +950,23 @@ def handle_update(upd):
         elif data == "m:bb":
             send_bb_menu(chat_id)
         elif data == "fb:main":
-            send_message(chat_id, "⏳ Đang tải kèo chính bóng đá...")
-            send_message(chat_id, format_main(soccer_main_picks(), "⚽ KÈO CHÍNH BÓNG ĐÁ"))
+            loading = send_loading(chat_id, "⏳ Đang tải kèo chính bóng đá...")
+            picks = soccer_main_picks()
+            if loading:
+                delete_message(chat_id, loading)
+            send_message(chat_id, format_main(picks, "⚽ KÈO CHÍNH BÓNG ĐÁ — GIẢI LỚN"), kb_menu_only())
         elif data == "fb:live":
-            send_message(chat_id, "⏳ Đang quét kèo rung live...")
-            send_message(chat_id, format_live(live_rung_scan()))
+            loading = send_loading(chat_id, "⏳ Đang quét kèo rung live...")
+            items = live_rung_scan()
+            if loading:
+                delete_message(chat_id, loading)
+            send_message(chat_id, format_live(items, "🔴 KÈO RUNG LIVE (thủ công)"), kb_menu_only())
         elif data == "bb:main":
-            send_message(chat_id, "⏳ Đang tải kèo chính bóng rổ...")
-            send_message(chat_id, format_main(basketball_main_picks(), "🏀 KÈO CHÍNH BÓNG RỔ"))
+            loading = send_loading(chat_id, "⏳ Đang tải kèo chính bóng rổ...")
+            picks = basketball_main_picks()
+            if loading:
+                delete_message(chat_id, loading)
+            send_message(chat_id, format_main(picks, "🏀 KÈO CHÍNH BÓNG RỔ — GIẢI LỚN"), kb_menu_only())
 
 def telegram_loop():
     while True:
@@ -838,7 +989,7 @@ def telegram_loop():
             time.sleep(3)
 
 def main():
-    print("Bot started. Polling Telegram + live rung every", LIVE_INTERVAL, "s")
+    print("Bot started. Auto live rung every", LIVE_INTERVAL, "s")
     threading.Thread(target=telegram_loop, daemon=True).start()
     threading.Thread(target=live_watcher, daemon=True).start()
     while True:
