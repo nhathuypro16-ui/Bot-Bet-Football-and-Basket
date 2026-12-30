@@ -31,23 +31,22 @@ KELLY_FRAC = 0.25
 
 def send_tg(text):
     if not TG_TOKEN or not TG_CHAT:
-        print("NO TELEGRAM CONFIG")
+        print("NO TELEGRAM CONFIG: missing TELEGRAM_TOKEN or TELEGRAM_CHAT_ID")
         print(text[:1000])
-        return
-    chunks = [text[i:i + 3900] for i in range(0, len(text), 3900)]
-    for chunk in chunks:
-        try:
-            requests.post(
-                f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-                json={
-                    "chat_id": TG_CHAT,
-                    "text": chunk,
-                    "disable_web_page_preview": True,
-                },
-                timeout=15,
-            )
-        except Exception as e:
-            print("TG ERROR:", e)
+        raise SystemExit(2)
+
+    r = requests.post(
+        f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+        json={
+            "chat_id": TG_CHAT,
+            "text": text[:4000],
+            "disable_web_page_preview": True,
+        },
+        timeout=20,
+    )
+    print("TG status:", r.status_code, r.text[:300])
+    if r.status_code != 200:
+        raise SystemExit(3)
 
 
 def get_json(path, retries=2):
