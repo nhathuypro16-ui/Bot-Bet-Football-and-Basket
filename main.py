@@ -4,6 +4,7 @@ import json
 import math
 import time
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 import requests
 
@@ -23,25 +24,49 @@ MIN_EV = 0.04
 MAX_STAKE = 0.08
 KELLY_FRAC = 0.25
 
-# Ngưỡng chất lượng phân tích
-QUALITY_BIGBET = 4      # cần >=4/5 yếu tố (lineup, injuries, form, predictor, h2h)
-QUALITY_REF = 3         # kèo tham khảo tối thiểu 3/5
+QUALITY_BIGBET = 4
+QUALITY_REF = 3
 
 LIVE_INTERVAL = 60
 LIVE_MIN_PROB = 0.70
 LIVE_ALERT_COOLDOWN = 300
+LIVE_MAX_ALERTS_PER_CYCLE = 12
 TIME_FUTURE_WINDOW = 48 * 3600
 TIME_PAST_WINDOW = 150 * 60
 
 STATE_FILE = "bot_state.json"
 HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
 
+# Chỉ dùng cho KÈO CHÍNH (giải lớn, soi kỹ bigbet)
 MAJOR_SOCCER_ESPN = [
     "uefa.champions", "uefa.europa", "uefa.conference",
     "eng.1", "esp.1", "ita.1", "ger.1", "fra.1",
     "ned.1", "por.1", "bra.1", "arg.1",
 ]
 MAJOR_BASKET_ESPN = ["nba", "euroleague", "mens-college-basketball"]
+
+# Dùng cho KÈO RUNG LIVE (gồm cả giải nhỏ/giải cỏ)
+LIVE_SOCCER_ESPN = [
+    "eng.1", "eng.2", "eng.3", "eng.4", "eng.5", "eng.fa", "eng.league_cup",
+    "esp.1", "esp.2", "esp.copa_del_rey",
+    "ita.1", "ita.2", "ita.coppa_italia",
+    "ger.1", "ger.2", "ger.dfb_pokal",
+    "fra.1", "fra.2", "fra.coupe_de_france",
+    "ned.1", "ned.2", "por.1", "por.2",
+    "bel.1", "tur.1", "gre.1", "sco.1", "sco.2", "wal.1", "irl.1",
+    "aut.1", "sui.1", "pol.1", "cze.1", "hun.1", "rom.1", "bul.1",
+    "srb.1", "cro.1", "svn.1", "svk.1", "ukr.1", "rus.1", "isr.1",
+    "den.1", "nor.1", "swe.1", "fin.1", "isl.1",
+    "bra.1", "bra.2", "arg.1", "arg.2", "chi.1", "col.1", "per.1",
+    "uru.1", "par.1", "ecu.1", "ven.1", "bol.1",
+    "usa.1", "usa.2", "mex.1", "mex.2", "crc.1", "hon.1",
+    "jpn.1", "jpn.2", "kor.1", "kor.2", "chn.1", "chn.2",
+    "ksa.1", "uae.1", "qat.1", "ind.1", "tha.1", "vleague",
+    "aus.1",
+    "uefa.champions", "uefa.europa", "uefa.conference",
+    "uefa.champions_qual", "uefa.europa_qual", "uefa.conference_qual",
+    "afc.champions", "caf.champions", "concacaf.champions",
+]
 
 PRIORITY_SOCCER_SPORTS = [
     "soccer_uefa_champs_league",
@@ -408,7 +433,6 @@ def context_from_summary(summary, home_id, away_id):
         "h_lineup": 0, "a_lineup": 0, "h_lineup_known": False, "a_lineup_known": False,
         "h_rating": 0.5, "a_rating": 0.5, "h_rating_known": False, "a_rating_known": False,
         "h_form": 0.5, "a_form": 0.5, "h_form_known": False, "a_form_known": False,
-        "h_record": "?", "a_record": "?",
     }
     for inj in summary.get("injuries") or []:
         tid = str((inj.get("team") or {}).get("id", ""))
@@ -443,19 +467,15 @@ def context_from_summary(summary, home_id, away_id):
         form = parse_form(c)
         v = 0.6 * wr + 0.4 * form
         recs = c.get("records") or []
-        rec_summary = str((recs[0] or {}).get("summary") or "?") if recs else "?"
         if c.get("homeAway") == "home":
             ctx["h_form"] = v
             ctx["h_form_known"] = bool(c.get("form") or recs)
-            ctx["h_record"] = rec_summary
         elif c.get("homeAway") == "away":
             ctx["a_form"] = v
             ctx["a_form_known"] = bool(c.get("form") or recs)
-            ctx["a_record"] = rec_summary
     return ctx
 
 def assess_quality(summary, ev, sport):
-    """Chấm 0..5 yếu tố phân tích: lineup, injuries, form, predictor, h2h/động lực."""
     comp = (ev.get("competitions") or [{}])[0]
     comps = comp.get("competitors") or []
     home = next((c for c in comps if c.get("homeAway") == "home"), {})
@@ -927,15 +947,8 @@ def soccer_main_picks(relaxed=False):
             for ev in fetch_odds(sk)[:20]:
                 if not odds_event_in_window(ev):
                     continue
-                eid = ev.get("id")
-                summ = espn_summary("soccer", sk.replace("soccer_", ""), eid) if eid else {}
-                quality, notes, ctx = assess_quality(summ, ev, "soccer")
-                if not relaxed and quality < QUALITY_BIGBET:
-                    continue
-                if relaxed and quality < QUALITY_REF:
-                    continue
                 try:
-                    picks += analyze_odds_event(ev, sk, relaxed, quality, notes, ctx)
+                    picks += analyze_odds_event(ev, sk, relaxed)
                 except Exception as e:
                     print("ERR soccer:", e)
                 time.sleep(0.12)
@@ -979,11 +992,15 @@ def get_basketball_main_with_fallback():
         return picks, True
     return [], True
 
-# ================= LIVE RUNG =================
-def live_rung_scan():
-    live = []
-    for lg in MAJOR_SOCCER_ESPN:
+# ================= LIVE RUNG — QUÉT CẢ GIẢI NHỎ =================
+def _fetch_league_live(lg):
+    out = []
+    try:
         sb = espn_scoreboard("soccer", lg)
+        league_name = lg
+        leagues_info = sb.get("leagues") or []
+        if leagues_info and isinstance(leagues_info, list):
+            league_name = leagues_info[0].get("name") or lg
         for ev in sb.get("events") or []:
             if espn_event_state(ev) != "in":
                 continue
@@ -1002,13 +1019,14 @@ def live_rung_scan():
             rem = max(1, 90 - minute)
             rem_half = max(1, 45 - minute) if period == 1 else rem
             diff = abs(hs - as_)
-            rate = 0.030 if diff <= 1 else 0.022
+            # Giải nhỏ thường cởi mở hơn, nhịp bàn cao hơn một chút
+            rate = 0.034 if diff <= 1 else 0.024
             lam_rem = rate * rem
             lam_half = rate * rem_half
             p_one = 1.0 - math.exp(-lam_rem)
             p_half = 1.0 - math.exp(-lam_half)
-            live.append({
-                "id": ev.get("id"), "league": lg,
+            out.append({
+                "id": ev.get("id"), "league": league_name, "league_slug": lg,
                 "match": f"{hn} {hs}-{as_} {an}",
                 "score": f"{hs}-{as_}", "minute": minute, "period": period,
                 "rem": rem, "rem_half": rem_half,
@@ -1016,16 +1034,76 @@ def live_rung_scan():
                 "p_075_rem": poisson_over(lam_rem, 0.75),
                 "p_075_half": poisson_over(lam_half, 0.75),
             })
-    live.sort(key=lambda x: (-x["p_one"], x["minute"]))
-    return live
+    except Exception:
+        pass
+    return out
 
-def format_live(items, title="🔴 KÈO RUNG TRỰC TIẾP"):
+def live_rung_scan():
+    leagues = list(dict.fromkeys(LIVE_SOCCER_ESPN))
+    results = []
+    # Quét song song nhiều giải để kịp 60 giây
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        for part in ex.map(_fetch_league_live, leagues):
+            results.extend(part)
+
+    # Quét thêm endpoint "all" nếu ESPN hỗ trợ
+    try:
+        sb_all = espn_scoreboard("soccer", "all")
+        for ev in sb_all.get("events") or []:
+            if espn_event_state(ev) != "in":
+                continue
+            comp = (ev.get("competitions") or [{}])[0]
+            comps = comp.get("competitors") or []
+            home = next((c for c in comps if c.get("homeAway") == "home"), {})
+            away = next((c for c in comps if c.get("homeAway") == "away"), {})
+            hn = (home.get("team") or {}).get("displayName", "Home")
+            an = (away.get("team") or {}).get("displayName", "Away")
+            hs = int(home.get("score") or 0)
+            as_ = int(away.get("score") or 0)
+            clock = (ev.get("status") or {}).get("displayClock") or "0"
+            m = re.findall(r"\d+", clock)
+            minute = int(m[0]) if m else 45
+            period = int((ev.get("status") or {}).get("period") or 1)
+            rem = max(1, 90 - minute)
+            rem_half = max(1, 45 - minute) if period == 1 else rem
+            diff = abs(hs - as_)
+            rate = 0.034 if diff <= 1 else 0.024
+            lam_rem = rate * rem
+            lam_half = rate * rem_half
+            p_one = 1.0 - math.exp(-lam_rem)
+            p_half = 1.0 - math.exp(-lam_half)
+            results.append({
+                "id": ev.get("id"), "league": "All", "league_slug": "all",
+                "match": f"{hn} {hs}-{as_} {an}",
+                "score": f"{hs}-{as_}", "minute": minute, "period": period,
+                "rem": rem, "rem_half": rem_half,
+                "p_one": p_one, "p_half": p_half,
+                "p_075_rem": poisson_over(lam_rem, 0.75),
+                "p_075_half": poisson_over(lam_half, 0.75),
+            })
+    except Exception:
+        pass
+
+    # Khử trùng theo id trận
+    seen = set()
+    unique = []
+    for it in results:
+        if it["id"] in seen:
+            continue
+        seen.add(it["id"])
+        unique.append(it)
+
+    unique.sort(key=lambda x: (-max(x["p_one"], x["p_half"]), x["minute"]))
+    return unique
+
+def format_live(items, title="🔴 KÈO RUNG TRỰC TIẾP (mọi giải đấu)"):
     if not items:
         return title + "\nHiện không có trận live nào đạt ngưỡng ≥70% có thêm bàn."
     lines = [title]
     for it in items[:20]:
+        lg = it.get("league") or it.get("league_slug") or ""
         lines.append(
-            f"• {it['match']} | {it['minute']}' | H{it['period']} còn {it['rem_half']}' "
+            f"• [{lg}] {it['match']} | {it['minute']}' | H{it['period']} còn {it['rem_half']}' "
             f"| P(+≥1 bàn cả trận)={it['p_one']:.0%} | P(+≥1 bàn H{it['period']})={it['p_half']:.0%} "
             f"| Rung H{it['period']} O0.5 ({it['p_half']:.0%}) | O0.75 ({it['p_075_half']:.0%})"
         )
@@ -1047,13 +1125,15 @@ def live_watcher():
                     continue
                 sent[key] = now
                 new_items.append(it)
+                if len(new_items) >= LIVE_MAX_ALERTS_PER_CYCLE:
+                    break
             if new_items:
                 STATE["live_sent"] = sent
                 save_state(STATE)
                 if TG_CHAT:
                     send_message(
                         TG_CHAT,
-                        format_live(new_items, "🚨 KÈO RUNG TỰ ĐỘNG — CÓ DẤU HIỆU THÊM BÀN ≥70%"),
+                        format_live(new_items, "🚨 KÈO RUNG TỰ ĐỘNG (MỌI GIẢI) — CÓ DẤU HIỆU THÊM BÀN ≥70%"),
                         kb_menu_only(),
                     )
         except Exception as e:
@@ -1087,7 +1167,7 @@ def handle_update(upd):
         if text.startswith("/start") or text.startswith("/menu"):
             send_root(chat_id)
         elif text == "/live":
-            send_message(chat_id, "⏳ Đang quét live...")
+            send_message(chat_id, "⏳ Đang quét live mọi giải...")
             send_message(chat_id, format_live(live_rung_scan()), kb_menu_only())
     elif "callback_query" in upd:
         cq = upd["callback_query"]
@@ -1114,11 +1194,11 @@ def handle_update(upd):
                 delete_message(chat_id, loading)
             send_message(chat_id, format_main(picks, "⚽ KÈO CHÍNH BÓNG ĐÁ — SOI KỸ BIGBET", relaxed), kb_menu_only())
         elif data == "fb:live":
-            loading = send_loading(chat_id, "⏳ Đang quét kèo rung live...")
+            loading = send_loading(chat_id, "⏳ Đang quét kèo rung live mọi giải...")
             items = live_rung_scan()
             if loading:
                 delete_message(chat_id, loading)
-            send_message(chat_id, format_live(items, "🔴 KÈO RUNG LIVE (thủ công)"), kb_menu_only())
+            send_message(chat_id, format_live(items, "🔴 KÈO RUNG LIVE (thủ công — mọi giải)"), kb_menu_only())
         elif data == "bb:main":
             loading = send_loading(chat_id, "⏳ Đang soi kỹ kèo chính bóng rổ...")
             picks, relaxed = get_basketball_main_with_fallback()
@@ -1147,7 +1227,7 @@ def telegram_loop():
             time.sleep(3)
 
 def main():
-    print("Bot started. Auto live rung every", LIVE_INTERVAL, "s")
+    print("Bot started. Live rung all leagues every", LIVE_INTERVAL, "s")
     threading.Thread(target=telegram_loop, daemon=True).start()
     threading.Thread(target=live_watcher, daemon=True).start()
     while True:
